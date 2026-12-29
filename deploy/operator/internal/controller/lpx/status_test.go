@@ -19,6 +19,7 @@ import (
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx"
 	lpxv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx/scheduler/v1alpha1"
+	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
 	"github.com/stretchr/testify/require"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -26,6 +27,25 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
+
+func TestWorkloadConfirmationOnUpgrade(t *testing.T) {
+	t.Log("Adopt an existing Ready workload with a confirmed download")
+	child := &v1alpha1.LPXGraphDeployment{Generation: 2}
+	child.Status.ObservedGeneration = child.Generation
+	child.Status.ModelDownload = &v1alpha1.ModelDownloadStatus{Builds: []string{modelDownloadTestBuildID}, LastCheckedAt: new(metav1.Now())}
+	setReadyCondition(child, v1beta1.DGDStateSuccessful, "")
+	pcs := &grovev1alpha1.PodCliqueSet{UID: "serving"}
+	child.Status.LastReadyWorkload = workloadConfirmation(child, pcs)
+	require.Equal(t, &v1alpha1.LPXGraphDeploymentConfirmation{ObservedGeneration: 2, PodCliqueSetUID: "serving"}, child.Status.LastReadyWorkload)
+
+	t.Log("A stale Ready condition cannot authorize a replacement or a new generation")
+	require.Nil(t, workloadConfirmation(child, &grovev1alpha1.PodCliqueSet{UID: "replacement"}))
+	child.Generation++
+	child.Status.ObservedGeneration = child.Generation
+	require.Nil(t, workloadConfirmation(child, pcs))
+	child.Status.LastReadyWorkload = nil
+	require.Nil(t, workloadConfirmation(child, pcs))
+}
 
 func TestPipelineRequestDeadlineFailureSurvivesReadyChanges(t *testing.T) {
 	t.Log("A scheduling cycle begins after Ready last became false")

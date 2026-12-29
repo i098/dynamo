@@ -90,13 +90,13 @@ func TestEnsureModelsDownloaded(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Log("Check uncached selected builds without acquiring their compiler snapshots")
-			builds, ready, err := ensureModelsDownloaded(t.Context(), tt.dgd, tt.registry, tt.existing)
+			builds, requested, err := ensureModelsDownloaded(t.Context(), tt.dgd, tt.registry, tt.existing)
 			if tt.wantErr != "" {
 				require.ErrorContains(t, err, tt.wantErr)
 			} else {
 				require.NoError(t, err)
 			}
-			require.Equal(t, tt.wantReady, ready)
+			require.Equal(t, tt.wantReady, err == nil && len(builds) == len(requested))
 			require.True(t, slices.Equal(builds, tt.wantBuilds), "downloaded builds = %v, want %v", builds, tt.wantBuilds)
 			if registry, ok := tt.registry.(*fakeModelDownloadRegistry); ok {
 				require.Equal(t, tt.wantCalls, registry.calls)
@@ -118,10 +118,10 @@ func TestEnsureModelsDownloadedSharesDeadlineAcrossBuilds(t *testing.T) {
 	started := time.Now()
 
 	t.Log("Continue checking later builds and retain their completed progress")
-	builds, result, err := ensureModelsDownloaded(ctx, dgd, registry, nil)
+	builds, requested, err := ensureModelsDownloaded(ctx, dgd, registry, nil)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.ErrorContains(t, err, "download failed")
-	require.Zero(t, result)
+	require.Len(t, requested, 2)
 	require.Equal(t, []string{modelDownloadTestBuildID, modelDownloadTestSecondBuildID}, registry.calls)
 	require.Equal(t, []string{modelDownloadTestSecondBuildID}, builds)
 	require.Zero(t, registry.acquireBuildCalls)
@@ -170,13 +170,13 @@ func TestRunningLPXModelDownloadRefresh(t *testing.T) {
 		name      string
 		checkedAt time.Time
 		ready     bool
+		requeue   time.Duration
 		err       error
 		wantCalls int
 	}{
 		{
 			name:      "fresh check skips ModelExpress",
 			checkedAt: time.Now(),
-			ready:     true,
 		},
 		{
 			name:      "stale check calls ModelExpress",
@@ -185,13 +185,14 @@ func TestRunningLPXModelDownloadRefresh(t *testing.T) {
 			wantCalls: 1,
 		},
 		{
-			name:      "stale check remains ready when ModelExpress is down",
+			name:      "failed refresh holds publication",
 			checkedAt: time.Now().Add(-modelDownloadRefreshInterval),
 			err:       fmt.Errorf("ModelExpress unavailable"),
 			wantCalls: 2,
 		},
 		{
-			name:      "stale check remains ready while an evicted model redownloads",
+			name:      "pending refresh holds publication",
+			requeue:   modelDownloadRequeueAfter,
 			checkedAt: time.Now().Add(-modelDownloadRefreshInterval),
 			wantCalls: 2,
 		},
@@ -202,11 +203,10 @@ func TestRunningLPXModelDownloadRefresh(t *testing.T) {
 			t.Log("Refresh a running workload while preserving its downloaded builds")
 			dgd := newModelDownloadDGD(modelDownloadTestBuildID)
 			child := &v1alpha1.LPXGraphDeployment{Generation: 1}
+			child.Status.LastReadyWorkload = &v1alpha1.LPXGraphDeploymentConfirmation{ObservedGeneration: 1, PodCliqueSetUID: "pcs"}
 			child.Status.ModelDownload = &v1alpha1.ModelDownloadStatus{
 				Builds: []string{modelDownloadTestBuildID}, LastCheckedAt: &metav1.Time{Time: tt.checkedAt},
 			}
-			child.Status.Conditions = []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue}}
-			child.Status.ObservedGeneration = child.Generation
 			registry := newModelDownloadRegistry(t,
 				map[string]bool{modelDownloadTestBuildID: tt.ready},
 				map[string]error{modelDownloadTestBuildID: tt.err},
@@ -215,12 +215,10 @@ func TestRunningLPXModelDownloadRefresh(t *testing.T) {
 			lpx := &graphReconciler{modelRegistry: registry}
 			for range 2 {
 				result, err := lpx.reconcileModelDownloads(t.Context(), child, dgd)
-				require.NoError(t, err)
-				require.Zero(t, result)
+				require.ErrorIs(t, err, tt.err)
+				require.Equal(t, tt.requeue, result.RequeueAfter)
 			}
-			if len(registry.calls) != tt.wantCalls {
-				t.Fatalf("ModelExpress calls = %d, want %d", len(registry.calls), tt.wantCalls)
-			}
+			require.Len(t, registry.calls, tt.wantCalls)
 
 			t.Log("Only a successful refresh starts another 24-hour cache window")
 			if tt.wantCalls > 0 && tt.ready {
@@ -229,9 +227,7 @@ func TestRunningLPXModelDownloadRefresh(t *testing.T) {
 				require.Equal(t, tt.checkedAt, child.Status.ModelDownload.LastCheckedAt.Time)
 			}
 
-			if !slices.Equal(child.Status.ModelDownload.Builds, []string{modelDownloadTestBuildID}) {
-				t.Fatalf("downloaded builds = %v, want preserved", child.Status.ModelDownload.Builds)
-			}
+			require.Equal(t, []string{modelDownloadTestBuildID}, child.Status.ModelDownload.Builds)
 		})
 	}
 }
@@ -246,9 +242,9 @@ func TestEnsureModelsDownloadedCheckTimeout(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), parentTimeout)
 			defer cancel()
 
-			_, ready, err := ensureModelsDownloaded(ctx, dgd, registry, nil)
+			builds, _, err := ensureModelsDownloaded(ctx, dgd, registry, nil)
 			require.NoError(t, err)
-			require.True(t, ready)
+			require.Equal(t, []string{modelDownloadTestBuildID}, builds)
 			require.Len(t, registry.deadlines, 1)
 			require.WithinDuration(t, started.Add(min(parentTimeout, modelDownloadCheckTimeout)), registry.deadlines[0], 100*time.Millisecond)
 		})
@@ -260,25 +256,20 @@ func TestModelDownloadCacheAcrossRevisions(t *testing.T) {
 		name       string
 		build      string
 		cacheAge   time.Duration
-		observed   bool
-		ready      bool
+		confirmed  bool
 		wantCached bool
 	}{
 		{name: "unchanged build survives an input edit", build: modelDownloadTestBuildID, wantCached: true},
 		{name: "new build is checked after an input edit", build: modelDownloadTestSecondBuildID},
-		{name: "expired cache is checked after an input edit", build: modelDownloadTestBuildID, cacheAge: modelDownloadRefreshInterval},
-		{name: "observed but not Ready still checks new builds", build: modelDownloadTestSecondBuildID, observed: true},
-		{name: "old Ready receipt cannot hide a new build failure", build: modelDownloadTestSecondBuildID, ready: true},
+		{name: "an expired build without confirmation", build: modelDownloadTestBuildID, cacheAge: modelDownloadRefreshInterval},
+		{name: "a changed registry invalidates the same generation", build: modelDownloadTestSecondBuildID, confirmed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Log("Retain a previous build's successful download while changing the desired input")
 			dgd := newModelDownloadDGD(tc.build)
 			child := &v1alpha1.LPXGraphDeployment{Generation: 1}
-			if tc.observed {
-				child.Status.ObservedGeneration = child.Generation
-			}
-			if tc.ready {
-				setReadyCondition(child, v1beta1.DGDStateSuccessful, "Previous input is ready")
+			if tc.confirmed {
+				child.Status.LastReadyWorkload = &v1alpha1.LPXGraphDeploymentConfirmation{ObservedGeneration: 1, PodCliqueSetUID: "pcs"}
 			}
 			checkedAt := metav1.NewTime(time.Now().Add(-tc.cacheAge))
 			child.Status.ModelDownload = &v1alpha1.ModelDownloadStatus{
@@ -289,6 +280,7 @@ func TestModelDownloadCacheAcrossRevisions(t *testing.T) {
 
 			t.Log("Reuse only fresh matching builds; new or expired builds must be checked successfully")
 			result, err := r.reconcileModelDownloads(t.Context(), child, dgd)
+			require.Nil(t, child.Status.LastReadyWorkload)
 			require.Zero(t, result)
 			if tc.wantCached {
 				require.NoError(t, err)

@@ -335,10 +335,23 @@ SPDX-License-Identifier: Apache-2.0
   acknowledgement and persisting status. Status-write failures remain errors.
   `reconcileWorkload` preserves its error and puts any bounded deadline retry in
   `ctrl.Result`; only the outer `Reconcile` converts that pair to a successful retry.
+- Check the published Grove roles and pipeline requests once before contacting
+  ModelExpress. Match requests to the published groups even during a layout
+  change. Count available replicas at the published capacity. Keep the graph
+  pending until the desired capacity is in place.
 - Check downloads before acquiring compiler metadata or deriving deadlines.
   Reuse fresh successful observations by build URL across revisions, without
-  renewing `LastCheckedAt`. Check new or expired builds. Only a Ready deployment
-  whose generation has been observed may ignore a failed periodic refresh.
+  renewing `LastCheckedAt`. Keep `status.lastReadyWorkload` independent of Pod
+  health and refresh warnings. Clear it on a generation, build URL or checkpoint
+  change, workload replacement, plan refusal or scheduling deadline failure.
+- Check new or expired downloads before publication. A failed or pending
+  refresh holds new requests, including external scale-out, even when Grove
+  has already created the cliques. Continue to report live health for the
+  same confirmed workload. Return errors for controller-runtime backoff.
+  Poll pending downloads every five seconds even when a Pod is unready.
+  Warn the owning DGD once after the LPX child records a refresh failure.
+  Keep `ModelExpressRefreshFailed` true until all checks succeed. Set it to
+  false on recovery. Remove it when the confirmation no longer applies.
 - Each build supplies nonempty `lpuUnits`. Runtimes read placement from the
   build, so the operator does not create runtime ConfigMaps.
 

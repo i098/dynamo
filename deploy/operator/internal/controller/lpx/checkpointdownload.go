@@ -13,21 +13,16 @@ import (
 	"time"
 
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
-	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx"
-	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 const checkpointDownloadPendingMessage = "Waiting for checkpoint downloads to complete"
 
-// reconcileCheckpointDownloads gates rendering on the checkpoints of resolved
-// workloads. Resolution accepts a checkpoint only for a hybrid Cyborg runtime,
-// so this never downloads a checkpoint that no conductor consumes. A
-// successful observation remains usable during periodic refreshes of a Ready
-// deployment. deployment is non-nil.
+// reconcileCheckpointDownloads holds publication, including external scale-out,
+// until all checkpoints are confirmed. A periodic refresh can still report the
+// health of the existing workload. deployment is non-nil.
 func (r *graphReconciler) reconcileCheckpointDownloads(
 	ctx context.Context,
 	deployment *v1alpha1.LPXGraphDeployment,
@@ -36,24 +31,22 @@ func (r *graphReconciler) reconcileCheckpointDownloads(
 	var (
 		lastCheckedAt *metav1.Time
 		existing      []string
-		recheck       bool
+		previous      []string
 	)
 
 	checkpoints := workloadCheckpoints(workloads)
 	if checkpointDownload := deployment.Status.CheckpointDownload; checkpointDownload != nil {
-		ready := meta.IsStatusConditionTrue(deployment.Status.Conditions, v1alpha1.LPXReadyCondition)
 		lastCheckedAt = checkpointDownload.LastCheckedAt
 
-		// Only a refresh of the confirmed set may tolerate a failed check; a
-		// changed set, such as a rebuilt build reference, stays gated.
-		recheck = ready && deployment.Status.ObservedGeneration == deployment.Generation && lastCheckedAt != nil &&
-			slices.Equal(checkpointKeys(checkpoints), checkpointDownload.Checkpoints)
-
+		previous = checkpointDownload.Checkpoints
 		if lastCheckedAt != nil && time.Since(lastCheckedAt.Time) < modelDownloadRefreshInterval {
 			existing = checkpointDownload.Checkpoints
 		}
 	}
 
+	if !slices.Equal(checkpointKeys(checkpoints), previous) || (len(checkpoints) > 0 && lastCheckedAt == nil) {
+		deployment.Status.LastReadyWorkload = nil
+	}
 	downloaded, pending, err := ensureCheckpointsDownloaded(ctx, checkpoints, r.modelRegistry, existing)
 
 	// Date confirmed checkpoints by their oldest confirmation so that pending
@@ -65,20 +58,10 @@ func (r *graphReconciler) reconcileCheckpointDownloads(
 	}
 
 	if err != nil || len(pending) > 0 {
-		if recheck {
-			if err != nil {
-				log.FromContext(ctx).Error(err, "Unable to refresh checkpoint downloads")
-			}
-			return ctrl.Result{}, nil
+		if deployment.Status.LastReadyWorkload == nil {
+			deployment.Status.CheckpointDownload = &v1alpha1.CheckpointDownloadStatus{Checkpoints: downloaded, LastCheckedAt: lastCheckedAt}
 		}
-
-		deployment.Status.CheckpointDownload = &v1alpha1.CheckpointDownloadStatus{Checkpoints: downloaded, LastCheckedAt: lastCheckedAt}
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-
-		setReadyCondition(deployment, v1beta1.DGDStatePending, checkpointDownloadPendingMessage+": "+strings.Join(pending, ", "))
-		return ctrl.Result{RequeueAfter: modelDownloadRequeueAfter}, nil
+		return waitForDownload(deployment, checkpointDownloadPendingMessage+": "+strings.Join(pending, ", "), err)
 	}
 
 	if len(downloaded) == 0 {

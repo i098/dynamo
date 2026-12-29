@@ -14,6 +14,7 @@ import (
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	lpxv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx/scheduler/v1alpha1"
+	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -21,12 +22,57 @@ import (
 
 const (
 	maxConditionMessageSize = 32768
+	maxEventNoteSize        = 1024
+
 	// SchedulingFailed is durable expiry/retry evidence, separate from aggregate Ready.
 	schedulingFailedCondition             = "SchedulingFailed"
 	pipelineRequestDeadlineExceededReason = "LPXSchedulingDeadlineExceeded"
+
+	refreshFailedCondition = "ModelExpressRefreshFailed"
 )
 
-// updateStatus persists the updated status on the deployment.
+func setRefreshCondition(deployment *v1alpha1.LPXGraphDeployment, err error) {
+	condition := metav1.Condition{Type: refreshFailedCondition, ObservedGeneration: deployment.Generation}
+	switch {
+	case deployment.Status.LastReadyWorkload == nil:
+		// The replacement can reach Ready in this same pass.
+		meta.RemoveStatusCondition(&deployment.Status.Conditions, refreshFailedCondition)
+		return
+	case err != nil:
+		condition.Status = metav1.ConditionTrue
+		condition.Reason = "RefreshFailed"
+		condition.Message = truncateMessage(err.Error(), maxConditionMessageSize)
+	case meta.IsStatusConditionTrue(deployment.Status.Conditions, refreshFailedCondition):
+		condition.Status = metav1.ConditionFalse
+		condition.Reason = "RefreshSucceeded"
+		condition.Message = "ModelExpress refresh succeeded"
+	default:
+		return
+	}
+	meta.SetStatusCondition(&deployment.Status.Conditions, condition)
+}
+
+// A missing or replaced PodCliqueSet cannot inherit a previous confirmation.
+func workloadConfirmation(deployment *v1alpha1.LPXGraphDeployment, pcs *grovev1alpha1.PodCliqueSet) *v1alpha1.LPXGraphDeploymentConfirmation {
+	status := &deployment.Status
+	if pcs == nil || !pcs.DeletionTimestamp.IsZero() || status.ObservedGeneration != deployment.Generation || isSchedulingFailedConditionCurrent(deployment) {
+		return nil
+	}
+	if last := status.LastReadyWorkload; last != nil {
+		if last.ObservedGeneration != deployment.Generation || last.PodCliqueSetUID != pcs.UID {
+			return nil
+		}
+		return last
+	}
+
+	// This also adopts a Ready workload on upgrade from an operator without this field.
+	ready := meta.FindStatusCondition(status.Conditions, v1alpha1.LPXReadyCondition)
+	if _, found := downloadRefreshAt(status); found && ready != nil && ready.ObservedGeneration == deployment.Generation && ready.Status == metav1.ConditionTrue {
+		return &v1alpha1.LPXGraphDeploymentConfirmation{ObservedGeneration: deployment.Generation, PodCliqueSetUID: pcs.UID}
+	}
+	return nil
+}
+
 func (r *graphReconciler) updateStatus(ctx context.Context, deployment *v1alpha1.LPXGraphDeployment, previous *v1alpha1.LPXGraphDeploymentStatus) error {
 	for name, component := range deployment.Status.Components {
 		ready := meta.FindStatusCondition(component.Conditions, v1alpha1.LPXReadyCondition)
@@ -55,6 +101,10 @@ func (r *graphReconciler) updateStatus(ctx context.Context, deployment *v1alpha1
 		meta.SetStatusCondition(&deployment.Status.Conditions, final)
 	}
 
+	if deployment.Status.LastReadyWorkload == nil {
+		meta.RemoveStatusCondition(&deployment.Status.Conditions, refreshFailedCondition)
+	}
+
 	// Persist the complete observation without overwriting per-workload readiness.
 	if apiequality.Semantic.DeepEqual(previous, &deployment.Status) {
 		return nil
@@ -65,6 +115,22 @@ func (r *graphReconciler) updateStatus(ctx context.Context, deployment *v1alpha1
 	}
 
 	return nil
+}
+
+// The DGD can be nil if the controller could not retrieve the owner.
+func (r *graphReconciler) recordRefreshWarning(
+	dgd *v1beta1.DynamoGraphDeployment,
+	deployment *v1alpha1.LPXGraphDeployment,
+	previous *v1alpha1.LPXGraphDeploymentStatus,
+) {
+	if dgd == nil {
+		return
+	}
+	refresh := meta.FindStatusCondition(deployment.Status.Conditions, refreshFailedCondition)
+	if refresh != nil && refresh.Status == metav1.ConditionTrue && !meta.IsStatusConditionTrue(previous.Conditions, refreshFailedCondition) {
+		r.recorder.Eventf(dgd, deployment, "Warning", refreshFailedCondition, "Refresh",
+			"%s", truncateMessage(refresh.Message, maxEventNoteSize))
+	}
 }
 
 // setReadyCondition updates the deployment's Ready condition.
@@ -82,7 +148,7 @@ func readyCondition(generation int64, state v1beta1.DGDState, message string) me
 	}
 	return metav1.Condition{
 		Type: v1alpha1.LPXReadyCondition, Status: status, ObservedGeneration: generation,
-		Reason: reason, Message: truncateConditionMessage(message),
+		Reason: reason, Message: truncateMessage(message, maxConditionMessageSize),
 	}
 }
 
@@ -92,9 +158,14 @@ func readyCondition(generation int64, state v1beta1.DGDState, message string) me
 func setPipelineRequestReadyCondition(conditions *[]metav1.Condition, generation int64, requests map[string]*lpxv1alpha1.LPUPipelineRequest) bool {
 	// Failures outrank pending receipts; stable name order keeps diagnostics consistent.
 	allBound := true
+	missing := false
 	var pending *lpxv1alpha1.LPUPipelineRequestStatus
 	for _, name := range slices.Sorted(maps.Keys(requests)) {
 		request := requests[name]
+		if request == nil {
+			missing = true
+			continue
+		}
 		// Only receipts for the request's current generation can prove Bound or failure.
 		var status *lpxv1alpha1.LPUPipelineRequestStatus
 		if request.Status != nil && request.Status.ObservedGeneration != nil && *request.Status.ObservedGeneration == request.Generation {
@@ -122,6 +193,10 @@ func setPipelineRequestReadyCondition(conditions *[]metav1.Condition, generation
 		allBound = false
 	}
 
+	if missing {
+		meta.SetStatusCondition(conditions, readyCondition(generation, v1beta1.DGDStatePending, "Waiting for the matching LPX pipeline request"))
+		return false
+	}
 	if !allBound {
 		setPipelineRequestPhaseCondition(conditions, generation, pending)
 	}
@@ -257,15 +332,15 @@ func pipelineRequestDiagnosticMessage(summary string, diagnostics []lpxv1alpha1.
 			break
 		}
 	}
-	return truncateConditionMessage(message.String())
+	return truncateMessage(message.String(), maxConditionMessageSize)
 }
 
-func truncateConditionMessage(message string) string {
-	if len(message) <= maxConditionMessageSize {
+func truncateMessage(message string, limit int) string {
+	if len(message) <= limit {
 		return message
 	}
 	const suffix = "..."
-	last := maxConditionMessageSize - len(suffix)
+	last := limit - len(suffix)
 	for last > 0 && !utf8.ValidString(message[:last]) {
 		last--
 	}

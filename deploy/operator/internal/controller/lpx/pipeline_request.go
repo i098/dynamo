@@ -51,6 +51,70 @@ func (r *graphReconciler) getPipelineRequests(ctx context.Context, pcs *grovev1a
 	return requests, nil
 }
 
+// publishedPipelineRequests selects requests for the current templates and live
+// capacity. A nil entry means an expected Agent has no matching request.
+// A conductor-only group has no Agents and needs no requests.
+func publishedPipelineRequests(
+	deployment *v1alpha1.LPXGraphDeployment,
+	pcs *grovev1alpha1.PodCliqueSet,
+	pcsgs map[string]*grovev1alpha1.PodCliqueScalingGroup,
+	requests map[string]*lpxv1alpha1.LPUPipelineRequest,
+) (map[string]string, map[string]map[string]*lpxv1alpha1.LPUPipelineRequest) {
+	groups := make(map[string]string)
+	byGroup := make(map[string]map[string]*lpxv1alpha1.LPUPipelineRequest, len(pcsgs))
+	for _, pcsg := range pcsgs {
+		// Leave an invalid group pending until capacity reconciliation can
+		// correct an explicit count or reject an external one.
+		if lpx.ValidateReplicas(pcsg.Spec.Replicas) != nil {
+			continue
+		}
+		matched := make(map[string]*lpxv1alpha1.LPUPipelineRequest)
+		byGroup[pcsg.Name] = matched
+		for _, clique := range pcs.Spec.Template.Cliques {
+			if !slices.Contains(pcsg.Spec.CliqueNames, clique.Name) {
+				continue
+			}
+			component := clique.Labels[consts.KubeLabelDynamoComponent]
+			groups[component] = pcsg.Name
+			if clique.Annotations[lpxv1alpha1.PodRoleAnnotation] != lpxv1alpha1.PodRoleAgent {
+				continue
+			}
+			group := ""
+			if len(pcsgs) > 1 {
+				group = component
+			}
+			model := clique.Annotations[lpxv1alpha1.PodModelAnnotation]
+			for replica := range pcsg.Spec.Replicas {
+				digest := pipelineRequestIdentityDigest(deployment.Namespace, deployment.Name, deployment.UID, group, model, replica)
+				name := pipelineRequestName(deployment.Name, digest)
+				request := requests[name]
+				if !matchesPublishedAgent(request, clique, pcsg.Name, replica) {
+					request = nil
+				}
+				matched[name] = request
+			}
+		}
+	}
+	return groups, byGroup
+}
+
+// The same request name can refer to an older build.
+func matchesPublishedAgent(request *lpxv1alpha1.LPUPipelineRequest, clique *grovev1alpha1.PodCliqueTemplateSpec, group string, replica int32) bool {
+	if request == nil || !request.DeletionTimestamp.IsZero() {
+		return false
+	}
+	target := request.Spec.MaterializationTarget.PodCliqueScalingGroupRef
+	if target == nil || target.Name != group || target.ReplicaIndex != int64(replica) {
+		return false
+	}
+	for _, key := range []string{lpx.WorkloadDigestAnnotation, lpxv1alpha1.CompilerSnapshotDigestAnnotation} {
+		if clique.Annotations[key] == "" || request.Annotations[key] != clique.Annotations[key] {
+			return false
+		}
+	}
+	return true
+}
+
 // resolvePipelineRequests collects missing or changed intent in replica/model order.
 // Pointer inputs are non-nil; deployment has a validated DGD controller owner.
 // currentRequests contains owned observations indexed by name and may be nil.

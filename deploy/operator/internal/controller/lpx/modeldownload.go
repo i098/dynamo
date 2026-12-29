@@ -19,7 +19,8 @@ import (
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx"
 	modelpb "github.com/ai-dynamo/modelexpress/modelexpress_client/go/gen/modelexpress/model"
-	"k8s.io/apimachinery/pkg/api/meta"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -32,6 +33,14 @@ const (
 	modelDownloadRefreshInterval = 24 * time.Hour
 	modelDownloadCheckTimeout    = 30 * time.Second
 )
+
+var errRefreshFailed = errors.New("ModelExpress refresh failed")
+
+// Invalid manifests and missing files remain errors.
+func manifestUnavailable(err error) bool {
+	return errors.Is(err, lpx.ErrBuildSnapshotAcquisition) &&
+		(status.Code(err) == codes.Unavailable || status.Code(err) == codes.DeadlineExceeded)
+}
 
 // newLPXModelRegistry constructs a registry from the non-nil operator configuration.
 func newLPXModelRegistry(config *configv1alpha1.OperatorConfiguration) (lpx.ModelRegistry, error) {
@@ -54,9 +63,21 @@ func newLPXModelRegistry(config *configv1alpha1.OperatorConfiguration) (lpx.Mode
 	return registry, nil
 }
 
-// reconcileModelDownloads gates startup on downloaded builds. A successful
-// observation remains usable during periodic refreshes of a Ready deployment.
-// deployment and dgd are non-nil.
+// A refresh preserves the published workload's live readiness. A new download
+// takes precedence until it succeeds. Both cases hold publication.
+func waitForDownload(deployment *v1alpha1.LPXGraphDeployment, message string, err error) (ctrl.Result, error) {
+	if err != nil {
+		if deployment.Status.LastReadyWorkload != nil {
+			err = fmt.Errorf("%w: %w", errRefreshFailed, err)
+		}
+		return ctrl.Result{}, err
+	}
+	if deployment.Status.LastReadyWorkload == nil {
+		setReadyCondition(deployment, v1beta1.DGDStatePending, message)
+	}
+	return ctrl.Result{RequeueAfter: modelDownloadRequeueAfter}, nil
+}
+
 func (r *graphReconciler) reconcileModelDownloads(
 	ctx context.Context,
 	deployment *v1alpha1.LPXGraphDeployment,
@@ -64,36 +85,30 @@ func (r *graphReconciler) reconcileModelDownloads(
 ) (ctrl.Result, error) {
 	var (
 		lastCheckedAt  *metav1.Time
+		previousBuilds []string
 		existingBuilds []string
-		recheck        bool
 	)
 
 	if modelDownload := deployment.Status.ModelDownload; modelDownload != nil {
-		ready := meta.IsStatusConditionTrue(deployment.Status.Conditions, v1alpha1.LPXReadyCondition)
 		lastCheckedAt = modelDownload.LastCheckedAt
-		recheck = ready && deployment.Status.ObservedGeneration == deployment.Generation && lastCheckedAt != nil
+		previousBuilds = modelDownload.Builds
 
 		if lastCheckedAt != nil && time.Since(lastCheckedAt.Time) < modelDownloadRefreshInterval {
 			existingBuilds = modelDownload.Builds
 		}
 	}
 
-	downloaded, ready, err := ensureModelsDownloaded(ctx, dgd, r.modelRegistry, existingBuilds)
-	if err != nil || !ready {
-		if recheck {
-			if err != nil {
-				log.FromContext(ctx).Error(err, "Unable to refresh model downloads")
-			}
-			return ctrl.Result{}, nil
+	downloaded, builds, err := ensureModelsDownloaded(ctx, dgd, r.modelRegistry, existingBuilds)
+	// An operator registry change can resolve the same build ID to a different URL.
+	if !slices.EqualFunc(builds, previousBuilds, func(build url.URL, key string) bool { return build.String() == key }) ||
+		(len(builds) > 0 && lastCheckedAt == nil) || (err != nil && len(builds) == 0) {
+		deployment.Status.LastReadyWorkload = nil
+	}
+	if err != nil || len(downloaded) != len(builds) {
+		if deployment.Status.LastReadyWorkload == nil {
+			deployment.Status.ModelDownload = &v1alpha1.ModelDownloadStatus{Builds: downloaded}
 		}
-
-		deployment.Status.ModelDownload = &v1alpha1.ModelDownloadStatus{Builds: downloaded}
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-
-		setReadyCondition(deployment, v1beta1.DGDStatePending, modelDownloadPendingMessage)
-		return ctrl.Result{RequeueAfter: modelDownloadRequeueAfter}, nil
+		return waitForDownload(deployment, modelDownloadPendingMessage, err)
 	}
 
 	if len(downloaded) == 0 {
@@ -109,26 +124,27 @@ func (r *graphReconciler) reconcileModelDownloads(
 	return ctrl.Result{}, nil
 }
 
-// ensureModelsDownloaded requires a non-nil dgd. registry may be nil unless
+// ensureModelsDownloaded returns the confirmed URLs and the complete requested set.
+// dgd is non-nil. registry may be nil unless
 // the graph contains LPX components.
 func ensureModelsDownloaded(
 	ctx context.Context,
 	dgd *v1beta1.DynamoGraphDeployment,
 	registry lpx.ModelRegistry,
 	existingBuilds []string,
-) ([]string, bool, error) {
+) ([]string, []url.URL, error) {
 	builds, err := collectBuilds(dgd, registry)
 	if err != nil {
-		return nil, false, err
+		return nil, nil, err
 	}
 
 	if len(builds) == 0 {
-		return nil, true, nil
+		return nil, nil, nil
 	}
 
 	downloaded, _, err := ensureDownloaded(ctx, builds, existingBuilds, "model",
 		func(build url.URL) string { return build.String() }, registry.EnsureDownloaded)
-	return downloaded, len(downloaded) == len(builds), err
+	return downloaded, builds, err
 }
 
 // ensureDownloaded returns downloaded and pending keys in input order, plus joined

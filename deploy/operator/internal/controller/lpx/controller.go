@@ -100,9 +100,9 @@ func (r *graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 		return ctrl.Result{}, nil
 	}
 
-	// A step whose error must not stop the pass, and a final plan that the Cyborg
-	// placement refuses.
-	var stepErr, refused error
+	var dgd *v1beta1.DynamoGraphDeployment
+	var pcs *grovev1alpha1.PodCliqueSet
+	var stepErr, refused, refreshErr error
 
 	// Persist the combined outcome before converting errors into bounded retries.
 	defer func(previous *v1alpha1.LPXGraphDeploymentStatus) {
@@ -128,10 +128,22 @@ func (r *graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 			deployment.Status.ObservedGeneration = deployment.Generation
 		default:
 			deployment.Status.ObservedGeneration = deployment.Generation
+			// Only the final graph outcome can confirm a new workload.
+			if pcs != nil {
+				deployment.Status.LastReadyWorkload = workloadConfirmation(deployment, pcs)
+			}
 		}
 
-		if statusErr := r.updateStatus(ctx, deployment, previous); statusErr != nil {
-			err = errors.Join(err, statusErr)
+		if refused != nil || isSchedulingFailedConditionCurrent(deployment) {
+			deployment.Status.LastReadyWorkload = nil
+		}
+
+		statusErr := r.updateStatus(ctx, deployment, previous)
+		if statusErr == nil {
+			r.recordRefreshWarning(dgd, deployment, previous)
+		}
+		if retryErr := errors.Join(statusErr, refreshErr); retryErr != nil {
+			err = errors.Join(err, retryErr)
 			result = ctrl.Result{}
 			return
 		}
@@ -158,7 +170,7 @@ func (r *graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 
 	// DGD identity and input revision are checked before any workload writes.
 	// A cache miss or delayed handoff is not cleanup authority; owner GC handles deletion.
-	dgd, err := getDynamoGraphDeployment(ctx, r.Client, deployment)
+	dgd, err = getDynamoGraphDeployment(ctx, r.Client, deployment)
 	if client.IgnoreNotFound(err) != nil {
 		return ctrl.Result{}, err
 	}
@@ -178,7 +190,7 @@ func (r *graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 
 	// Resolve the owned Grove hierarchy from one cache observation. A PCS that does
 	// not exist stays nil, and the workload step creates it.
-	pcs, err := getPodCliqueSet(ctx, r.Client, deployment)
+	pcs, err = getPodCliqueSet(ctx, r.Client, deployment)
 	if client.IgnoreNotFound(err) != nil {
 		return ctrl.Result{}, err
 	}
@@ -189,6 +201,7 @@ func (r *graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 		requests map[string]*lpxv1alpha1.LPUPipelineRequest
 	)
 
+	deployment.Status.LastReadyWorkload = workloadConfirmation(deployment, pcs)
 	if pcs != nil {
 		if !pcs.DeletionTimestamp.IsZero() {
 			setReadyCondition(deployment, v1beta1.DGDStatePending, "Waiting for PodCliqueSet garbage collection")
@@ -216,6 +229,10 @@ func (r *graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 			return ctrl.Result{}, err
 		}
 
+		// A refresh can stop reconciliation before the next workload is resolved.
+		ready := publishedReadiness(ctx, deployment, dgd, pcs, pcsgs, pclqs, requests)
+		meta.SetStatusCondition(&deployment.Status.Conditions, ready)
+
 		// A replacement Cyborg Pod of a serving replica must not wait behind its placement
 		// gate for a download. A placement error must not stop the PodCliqueSet write that
 		// corrects it.
@@ -227,11 +244,12 @@ func (r *graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 	// Agents from the old template, requiring another release cycle.
 	stepErr = errors.Join(stepErr, r.removeReleasedAgentPods(ctx, pcsgs, requests))
 
-	if result, err := r.reconcileModelDownloads(ctx, deployment, dgd); err != nil || result.RequeueAfter > 0 {
-		return result, err
+	result, err = r.reconcileWorkloads(ctx, deployment, dgd, pcs, pcsgs, pclqs, requests)
+	if errors.Is(err, errRefreshFailed) {
+		refreshErr, err = err, nil
+		setRefreshCondition(deployment, refreshErr)
 	}
-
-	return r.reconcileWorkloads(ctx, deployment, dgd, pcs, pcsgs, pclqs, requests)
+	return result, err
 }
 
 // reconcileWorkloads consumes owned observations; DGD and deployment are non-nil.
@@ -249,8 +267,15 @@ func (r *graphReconciler) reconcileWorkloads(
 	pclqs map[string]*grovev1alpha1.PodClique,
 	requests map[string]*lpxv1alpha1.LPUPipelineRequest,
 ) (result ctrl.Result, err error) {
+	if result, err := r.reconcileModelDownloads(ctx, deployment, dgd); err != nil || result.RequeueAfter > 0 {
+		return result, err
+	}
+
 	// Resolve and render every workload before deleting the running PCS.
 	workloads, err := r.resolveWorkloads(ctx, deployment, dgd)
+	if deployment.Status.LastReadyWorkload != nil && manifestUnavailable(err) {
+		return ctrl.Result{}, fmt.Errorf("%w: %w", errRefreshFailed, err)
+	}
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -266,9 +291,11 @@ func (r *graphReconciler) reconcileWorkloads(
 	if result, err := r.reconcileCheckpointDownloads(ctx, deployment, workloads); err != nil || result.RequeueAfter > 0 {
 		return result, err
 	}
+	setRefreshCondition(deployment, nil)
 
 	// Grove rolls compatible layouts; immutable structure changes replace the PCS.
 	if pcs != nil && !podCliqueSetLayoutMatches(pcs, desiredPCS) {
+		deployment.Status.LastReadyWorkload = nil
 		setReadyCondition(deployment, v1beta1.DGDStatePending, "Waiting for the previous PodCliqueSet and its requests to be deleted")
 		return ctrl.Result{}, deletePodCliqueSet(ctx, r, pcs)
 	}
@@ -321,10 +348,9 @@ func (r *graphReconciler) reconcileWorkloads(
 		result = requeueForPipelineRequestDeadline(deadlineAt, result, err)
 	}()
 
-	// Preserve live readiness while configuration and replica changes are pending.
-	var readinessResult ctrl.Result
-	if pcs != nil {
-		readinessResult = r.reconcileReadiness(ctx, deployment, dgd, pcs, pcsgs, pclqs, workloads, desiredRequests, scalingDeferred)
+	ready := pcs != nil && meta.IsStatusConditionTrue(deployment.Status.Conditions, v1alpha1.LPXReadyCondition)
+	if scalingDeferred && ready {
+		setReadyCondition(deployment, v1beta1.DGDStatePending, "Replica changes are deferred until the Grove coherent update completes")
 	}
 
 	// Let the API server refuse a new request before a PCS update rolls the running workload to it.
@@ -405,10 +431,13 @@ func (r *graphReconciler) reconcileWorkloads(
 
 	// Explicit capacity must converge before publishing new requests at that capacity.
 	if scalingDeferred {
-		return readinessResult, nil
+		return ctrl.Result{}, nil
 	}
 
 	if len(missingRequests) > 0 {
+		if ready {
+			setReadyCondition(deployment, v1beta1.DGDStatePending, "Waiting for the desired LPX pipeline requests")
+		}
 		return ctrl.Result{}, r.reconcilePipelineRequests(ctx, deployment, pcs, pcsgs, pclqs, requests, missingRequests)
 	}
 
@@ -417,7 +446,10 @@ func (r *graphReconciler) reconcileWorkloads(
 		return ctrl.Result{}, nil
 	}
 
-	return readinessResult, nil
+	if refreshAt, found := downloadRefreshAt(&deployment.Status); found && ready {
+		return ctrl.Result{RequeueAfter: max(modelDownloadRequeueAfter, time.Until(refreshAt))}, nil
+	}
+	return ctrl.Result{}, nil
 }
 
 // pipelineRequestDeadlineSeconds selects each model's source component policy.
@@ -461,7 +493,7 @@ func resolveWorkloadCapacity(
 	}
 
 	// Live capacity from an external scaler or a scaling wait can exceed the supported range.
-	if err := workload.ValidateReplicas(replicas); err != nil {
+	if err := lpx.ValidateReplicas(replicas); err != nil {
 		return 0, nil, false, err
 	}
 	return replicas, explicit, required, nil
@@ -579,67 +611,40 @@ func (r *graphReconciler) reconcileRuntimeResources(ctx context.Context, deploym
 	return nil
 }
 
-// reconcileReadiness combines scheduler receipts with Grove runtime readiness.
-// All pointer inputs are non-nil and refer to the same observed workload.
-func (r *graphReconciler) reconcileReadiness(
+// A pending download can override graph readiness while components report live health.
+func publishedReadiness(
 	ctx context.Context,
 	deployment *v1alpha1.LPXGraphDeployment,
 	dgd *v1beta1.DynamoGraphDeployment,
 	pcs *grovev1alpha1.PodCliqueSet,
 	pcsgs map[string]*grovev1alpha1.PodCliqueScalingGroup,
 	pclqs map[string]*grovev1alpha1.PodClique,
-	workloads []*lpx.Workload,
 	requests map[string]*lpxv1alpha1.LPUPipelineRequest,
-	scalingDeferred bool,
-) ctrl.Result {
-	readiness := dynamo.GroveReadiness{Ready: true}
+) metav1.Condition {
+	members := lpx.ComponentGroups(dgd)
+	groups, byGroup := publishedPipelineRequests(deployment, pcs, pcsgs, requests)
+	all := make(map[string]*lpxv1alpha1.LPUPipelineRequest, len(requests))
 	deployment.Status.Components = make(map[string]v1alpha1.LPXComponentStatus)
-
-	for _, workload := range workloads {
-		observed := dynamo.EvaluateLPXGroveReadiness(ctx, dgd, workload.ServingComponentName(), workload.ComponentNames(), pcs, pcsgs[workload.ScalingGroup()], pclqs)
-
-		state := v1beta1.DGDStatePending
-		if observed.Ready {
-			state = v1beta1.DGDStateSuccessful
-		}
-		conditions := []metav1.Condition{readyCondition(deployment.Generation, state, observed.Message)}
-		groupRequests := make(map[string]*lpxv1alpha1.LPUPipelineRequest)
-		for name, request := range requests {
-			if request.Spec.MaterializationTarget.PodCliqueScalingGroupRef.Name == workload.ScalingGroup() {
-				groupRequests[name] = request
+	ready := []metav1.Condition{readyCondition(deployment.Generation, v1beta1.DGDStateSuccessful, "")}
+	for _, name := range slices.Sorted(maps.Keys(members)) {
+		group := groups[name]
+		observed := dynamo.EvaluateLPXGroveReadiness(ctx, dgd, name, members[name], pcs, pcsgs[group], pclqs)
+		state := v1beta1.DGDStateSuccessful
+		if !observed.Ready {
+			state = v1beta1.DGDStatePending
+			if ready[0].Status == metav1.ConditionTrue {
+				ready[0] = readyCondition(deployment.Generation, state, observed.Message)
 			}
 		}
-		setPipelineRequestReadyCondition(&conditions, deployment.Generation, groupRequests)
+		conditions := []metav1.Condition{readyCondition(deployment.Generation, state, observed.Message)}
+		setPipelineRequestReadyCondition(&conditions, deployment.Generation, byGroup[group])
+		maps.Copy(all, byGroup[group])
 		for name, status := range observed.ComponentStatuses {
 			deployment.Status.Components[name] = v1alpha1.LPXComponentStatus{ComponentReplicaStatus: status, Conditions: conditions}
 		}
-
-		if !observed.Ready && readiness.Ready {
-			readiness = observed
-		}
 	}
-
-	if !setPipelineRequestReadyCondition(&deployment.Status.Conditions, deployment.Generation, requests) {
-		return ctrl.Result{}
-	}
-
-	if !readiness.Ready {
-		setReadyCondition(deployment, v1beta1.DGDStatePending, readiness.Message)
-		return ctrl.Result{}
-	}
-
-	if scalingDeferred {
-		setReadyCondition(deployment, v1beta1.DGDStatePending, "Replica changes are deferred until the Grove coherent update completes")
-		return ctrl.Result{}
-	}
-
-	setReadyCondition(deployment, v1beta1.DGDStateSuccessful, readiness.Message)
-
-	if refreshAt, found := downloadRefreshAt(&deployment.Status); found {
-		return ctrl.Result{RequeueAfter: max(modelDownloadRequeueAfter, time.Until(refreshAt))}
-	}
-
-	return ctrl.Result{}
+	setPipelineRequestReadyCondition(&ready, deployment.Generation, all)
+	return ready[0]
 }
 
 // downloadRefreshAt returns when the earlier of the recorded build and

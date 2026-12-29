@@ -6,6 +6,7 @@ package v1alpha1
 import (
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 const (
@@ -62,7 +63,7 @@ type LPXGraphDeploymentStatus struct {
 	// Every spec.inputRevision change advances the child generation.
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
-	// conditions reports readiness and scheduling deadline failures.
+	// conditions reports readiness, scheduling failures and ModelExpress refresh failures.
 	// Ready uses reason Ready, Pending, or Failed and a diagnostic message.
 	// SchedulingFailed independently retains deadline failure and retry state.
 	// +optional
@@ -72,6 +73,10 @@ type LPXGraphDeploymentStatus struct {
 	// components reports logical replicas by authored component name, never Agent Pods.
 	// +optional
 	Components map[string]LPXComponentStatus `json:"components,omitempty"`
+	// lastReadyWorkload identifies the workload that reached Ready with the
+	// recorded build URLs and checkpoint keys. A change to either set clears it.
+	// +optional
+	LastReadyWorkload *LPXGraphDeploymentConfirmation `json:"lastReadyWorkload,omitempty"`
 	// modelDownload retains the existing remote-build download progress.
 	// +optional
 	ModelDownload *ModelDownloadStatus `json:"modelDownload,omitempty"`
@@ -80,6 +85,17 @@ type LPXGraphDeploymentStatus struct {
 	// presence also records that the deployment adopts build checkpoints.
 	// +optional
 	CheckpointDownload *CheckpointDownloadStatus `json:"checkpointDownload,omitempty"`
+}
+
+// LPXGraphDeploymentConfirmation identifies one published LPX workload.
+type LPXGraphDeploymentConfirmation struct {
+	// observedGeneration identifies the LPXGraphDeployment generation that reached Ready.
+	// +required
+	ObservedGeneration int64 `json:"observedGeneration"`
+
+	// podCliqueSetUID distinguishes replacements with the same name.
+	// +required
+	PodCliqueSetUID types.UID `json:"podCliqueSetUID"`
 }
 
 // ModelDownloadStatus contains the status of remote LPU model downloads.

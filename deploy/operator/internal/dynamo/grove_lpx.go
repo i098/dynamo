@@ -73,11 +73,11 @@ func EvaluateLPXGroveReadiness(ctx context.Context, source *v1beta1.DynamoGraphD
 		return pending("Waiting for the exact observed LPX scaling group")
 	}
 	status.ScheduledReplicas = new(pcsg.Status.ScheduledReplicas)
-	replicas := ptr.Deref(component.Replicas, pcsg.Spec.Replicas)
-	if pcsg.Spec.Replicas != replicas || pcsg.Status.CurrentPodCliqueSetGenerationHash == nil || *pcsg.Status.CurrentPodCliqueSetGenerationHash != *hash {
+	if pcsg.Status.CurrentPodCliqueSetGenerationHash == nil || *pcsg.Status.CurrentPodCliqueSetGenerationHash != *hash {
 		return pending("LPX scaling group has not applied the desired revision and capacity")
 	}
-	// Observe every member before returning so partial draft readiness remains visible.
+	// Count the published replicas even while a new build holds a capacity change.
+	replicas := pcsg.Spec.Replicas
 	completed = pcsg.Status.Replicas == replicas && pcsg.Status.UpdatedReplicas == replicas
 	unreadyMessage := ""
 	for replica := range replicas {
@@ -125,6 +125,9 @@ func EvaluateLPXGroveReadiness(ctx context.Context, source *v1beta1.DynamoGraphD
 		if replicaReady {
 			verifiedAvailable++
 		}
+	}
+	if ptr.Deref(component.Replicas, replicas) != replicas {
+		return pending("LPX scaling group has not applied the desired revision and capacity")
 	}
 	if unreadyMessage != "" {
 		return pending(unreadyMessage)
