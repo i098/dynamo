@@ -237,7 +237,7 @@ impl LLMEngine for LpxEngine {
 
     async fn generate(
         &self,
-        request: PreprocessedRequest,
+        mut request: PreprocessedRequest,
         ctx: GenerateContext,
     ) -> Result<OutputStream, DynamoError> {
         let client = self.connected()?;
@@ -245,7 +245,7 @@ impl LLMEngine for LpxEngine {
         // A request this sidecar rejects is a deterministic 4xx: deliver it as
         // the first stream item so the frontend does not migrate it.
         let (proto_request, rejection, is_cleanup) = match build_generate_request(
-            &request,
+            &mut request,
             &request_id,
             &self.discovered,
         ) {

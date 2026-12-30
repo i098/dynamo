@@ -55,6 +55,20 @@ The aggregated launcher does not accept custom configuration files. Add `guided_
 
 See the [shared operational limits](#operational-limits) for migration rules, observability, planning, cache offloading, and shutdown behavior.
 
+## LPX
+
+An LPX worker can constrain a response if its OpenEngine model reports `guided_decoding.supported = true` and lists the requested mode. For example, include this field in a completion request to select one of two strings.
+
+```json
+{"guided_choice": ["New York", "New Orleans"]}
+```
+
+Set a token limit that lets the model complete a choice. LPX sends the strings and the token limit to the engine. It rejects a choice list with an empty string. The Dynamo frontend treats a standalone empty list or a modifier without a constraint as an ordinary request.
+
+The sidecar checks each mode separately. A plain JSON object can use JSON object mode. Additional schema requirements need JSON schema mode. LPX can also send a regular expression, an EBNF grammar or a structural tag to a worker that advertises that mode. A worker can reject unsupported syntax. LPX accepts the default backend or `llguidance`. OpenEngine has no field for `guided_whitespace_pattern`, so LPX rejects that option.
+
+In split serving, the prefill engine also receives the guide. With vLLM prefill, omit the backend override and supply a JSON schema as an object.
+
 ## Direct mode
 
 In direct mode (`python -m dynamo.frontend --direct --engine-url HOST:PORT`) the frontend runs the engine code the sidecar uses (`dynamo-sglang`) itself and dials each engine, so that engine's sidecar limits apply. Direct mode supports SGLang's Rust server only, and adds these limits:
