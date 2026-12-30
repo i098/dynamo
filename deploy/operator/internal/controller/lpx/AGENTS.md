@@ -352,6 +352,9 @@ SPDX-License-Identifier: Apache-2.0
   Warn the owning DGD once after the LPX child records a refresh failure.
   Keep `ModelExpressRefreshFailed` true until all checks succeed. Set it to
   false on recovery. Remove it when the confirmation no longer applies.
+- Read each download stream until a terminal update or the per-item deadline.
+  Report new build and checkpoint failures on the owning DGD after saving the
+  LPX child status. A pending retry reports only its current state.
 - Each build supplies nonempty `lpuUnits`. Runtimes read placement from the
   build, so the operator does not create runtime ConfigMaps.
 

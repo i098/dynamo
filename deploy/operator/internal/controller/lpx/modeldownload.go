@@ -34,7 +34,10 @@ const (
 	modelDownloadCheckTimeout    = 30 * time.Second
 )
 
-var errRefreshFailed = errors.New("ModelExpress refresh failed")
+var (
+	errRefreshFailed  = errors.New("ModelExpress refresh failed")
+	errDownloadFailed = errors.New("download failed")
+)
 
 // Invalid manifests and missing files remain errors.
 func manifestUnavailable(err error) bool {
@@ -182,7 +185,7 @@ func ensureDownloaded[T any](
 		cancel()
 
 		if err != nil {
-			downloadErrors = append(downloadErrors, fmt.Errorf("ensure %s %q is downloaded: %w", kind, itemKey, err))
+			downloadErrors = append(downloadErrors, fmt.Errorf("%s %q %w: %w", kind, itemKey, errDownloadFailed, err))
 			continue
 		}
 		if !itemDownloaded {

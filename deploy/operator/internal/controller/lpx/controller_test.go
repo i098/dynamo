@@ -3337,13 +3337,40 @@ func TestSelectedLPXColdCacheDownloadsBeforeSnapshot(t *testing.T) {
 	reconciler := newLPXTestReconciler(t, registry, child, dgd)
 	request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(child)}
 
-	t.Log("Check Model Express before acquiring the initial build snapshot")
+	t.Log("Warn the owner once for a repeated download failure")
+	recorder := &lpxEventRecorder{FakeRecorder: events.NewFakeRecorder(10)}
+	reconciler.recorder = recorder
+	missing := errors.New("no matching objects " + strings.Repeat("x", 1200))
+	reconciler.modelRegistry = &fakeModelDownloadRegistry{ModelRegistry: registry, err: map[string]error{registry.buildURL.String(): missing}}
+	for range 2 {
+		_, err := reconciler.Reconcile(t.Context(), request)
+		require.ErrorIs(t, err, missing)
+	}
+	require.NoError(t, reconciler.Get(t.Context(), request.NamespacedName, child))
+	failed := meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition)
+	require.Equal(t, v1alpha1.LPXReadyReasonFailed, failed.Reason)
+	require.Contains(t, failed.Message, missing.Error())
+	require.Len(t, recorder.Events, 1)
+	require.Equal(t, dgd.UID, recorder.regarding.(*v1beta1.DynamoGraphDeployment).UID)
+	require.Equal(t, child.UID, recorder.related.(*v1alpha1.LPXGraphDeployment).UID)
+	warning := <-recorder.Events
+	note, ok := strings.CutPrefix(warning, "Warning ModelExpressDownloadFailed ")
+	require.True(t, ok)
+	require.Contains(t, note, registry.buildURL.String())
+	require.Contains(t, note, "no matching objects")
+	require.LessOrEqual(t, len(note), 1024)
+
+	t.Log("Report the current retry while the build snapshot is pending")
+	reconciler.modelRegistry = registry
 	result, err := reconciler.Reconcile(t.Context(), request)
 	require.NoError(t, err)
 	require.Equal(t, modelDownloadRequeueAfter, result.RequeueAfter)
 	require.Equal(t, []string{"download"}, registry.calls)
 	require.NoError(t, reconciler.Get(t.Context(), request.NamespacedName, child))
-	require.False(t, meta.IsStatusConditionTrue(child.Status.Conditions, "Ready"))
+	ready := meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition)
+	require.Equal(t, v1alpha1.LPXReadyReasonPending, ready.Reason)
+	require.Equal(t, modelDownloadPendingMessage, ready.Message)
+	require.Empty(t, recorder.Events)
 	require.NotNil(t, child.Status.ModelDownload)
 	require.Empty(t, child.Status.ModelDownload.Builds)
 	sets := &grovev1alpha1.PodCliqueSetList{}

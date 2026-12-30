@@ -19,6 +19,8 @@ import (
 	"time"
 
 	modelpb "github.com/ai-dynamo/modelexpress/modelexpress_client/go/gen/modelexpress/model"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 var (
@@ -83,11 +85,10 @@ func (r *defaultModelRegistry) EnsureDownloaded(ctx context.Context, buildURL ur
 		if r.mxClient == nil {
 			return false, fmt.Errorf("Model Express client is required for GCS model downloads")
 		}
-		downloaded, _, err := r.ensureModelExpressDownload(ctx, &modelpb.ModelDownloadRequest{
+		return r.ensureModelExpressDownload(ctx, &modelpb.ModelDownloadRequest{
 			ModelName: buildURL.String(),
 			Provider:  modelpb.ModelProvider_GCS,
 		})
-		return downloaded, err
 	default:
 		return false, fmt.Errorf("unsupported build download scheme %q", buildURL.Scheme)
 	}
@@ -107,67 +108,79 @@ func (r *defaultModelRegistry) EnsureCheckpointDownloaded(
 	}
 
 	// Request the pinned revision; Model Express resolves it before claiming a download.
-	downloaded, update, err := r.ensureModelExpressDownload(ctx, &modelpb.ModelDownloadRequest{
+	return r.ensureModelExpressDownload(ctx, &modelpb.ModelDownloadRequest{
 		ModelName: checkpoint.Model,
 		Provider:  modelpb.ModelProvider_HUGGING_FACE,
 		Revision:  &checkpoint.Revision,
 	})
+}
+
+// The caller supplies one deadline for the entire stream, including progress updates.
+func (r *defaultModelRegistry) ensureModelExpressDownload(
+	ctx context.Context,
+	request *modelpb.ModelDownloadRequest,
+) (bool, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	stream, err := r.mxClient.EnsureModelDownloaded(ctx, request)
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("start ModelExpress download: %w", err)
 	}
 
-	// Servers before Model Express 0.6.0 ignore the revision and report none.
+	progress := false
+	for {
+		update, err := stream.Recv()
+		if err != nil {
+			// A server deadline or a transport failure still needs to reach the controller.
+			timedOut := ctx.Err() == context.DeadlineExceeded &&
+				(errors.Is(err, context.DeadlineExceeded) || status.Code(err) == codes.DeadlineExceeded)
+			if progress && (errors.Is(err, io.EOF) || timedOut) {
+				return false, nil
+			}
+			if errors.Is(err, io.EOF) {
+				return false, errors.New("ModelExpress returned no status")
+			}
+			return false, fmt.Errorf("receive ModelExpress download status: %w", err)
+		}
+
+		switch update.GetStatus() {
+		case modelpb.ModelStatus_DOWNLOADED, modelpb.ModelStatus_DOWNLOADING:
+			if err := validateDownloadRevision(request, update); err != nil {
+				return false, err
+			}
+			if update.GetStatus() == modelpb.ModelStatus_DOWNLOADED {
+				return true, nil
+			}
+			progress = true
+		case modelpb.ModelStatus_ERROR:
+			// Keep each diagnostic on one line when several downloads fail.
+			message := strings.Join(strings.Fields(update.GetMessage()), " ")
+			if message == "" {
+				message = "model express reported download error"
+			}
+			return false, errors.New(message)
+		default:
+			return false, fmt.Errorf("ModelExpress returned unexpected status %s", update.GetStatus())
+		}
+	}
+}
+
+func validateDownloadRevision(request *modelpb.ModelDownloadRequest, update *modelpb.ModelStatusUpdate) error {
+	if request.Revision == nil {
+		return nil
+	}
+	checkpoint := Checkpoint{Model: request.GetModelName(), Revision: request.GetRevision()}
 	if update.ResolvedRevision == nil {
-		return false, fmt.Errorf(
+		return fmt.Errorf(
 			"model express did not report a resolved revision for %q; checkpoint downloads require Model Express 0.6.0 or later",
 			checkpoint.Key(),
 		)
 	}
 	if resolved := update.GetResolvedRevision(); resolved != checkpoint.Revision {
-		return false, fmt.Errorf("model express resolved %q to revision %q, want %q", checkpoint.Model, resolved, checkpoint.Revision)
+		return fmt.Errorf("model express resolved %q to revision %q, want %q", checkpoint.Model, resolved, checkpoint.Revision)
 	}
-	return downloaded, nil
-}
-
-// ensureModelExpressDownload sends one download request and classifies the first
-// status update. It returns the update when the status is DOWNLOADED or
-// DOWNLOADING. The receiver must have a non-nil Model Express client.
-func (r *defaultModelRegistry) ensureModelExpressDownload(
-	ctx context.Context,
-	request *modelpb.ModelDownloadRequest,
-) (bool, *modelpb.ModelStatusUpdate, error) {
-	rpcCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	modelName := request.GetModelName()
-
-	stream, err := r.mxClient.EnsureModelDownloaded(rpcCtx, request)
-	if err != nil {
-		return false, nil, fmt.Errorf("ensure model express download for %q: %w", modelName, err)
-	}
-
-	update, err := stream.Recv()
-	if err != nil {
-		if errors.Is(err, io.EOF) {
-			return false, nil, fmt.Errorf("model express returned no status for %q", modelName)
-		}
-		return false, nil, fmt.Errorf("receive model express download status for %q: %w", modelName, err)
-	}
-
-	switch update.GetStatus() {
-	case modelpb.ModelStatus_DOWNLOADED:
-		return true, update, nil
-	case modelpb.ModelStatus_DOWNLOADING:
-		return false, update, nil
-	case modelpb.ModelStatus_ERROR:
-		message := update.GetMessage()
-		if message == "" {
-			message = "model express reported download error"
-		}
-		return false, nil, fmt.Errorf("model express download failed for %q: %s", modelName, message)
-	default:
-		return false, nil, fmt.Errorf("model express returned unexpected status %s for %q", update.GetStatus(), modelName)
-	}
+	return nil
 }
 
 // BuildURL resolves id against the configured registry URL. Absolute references

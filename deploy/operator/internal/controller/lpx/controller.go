@@ -106,6 +106,7 @@ func (r *graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 
 	// Persist the combined outcome before converting errors into bounded retries.
 	defer func(previous *v1alpha1.LPXGraphDeploymentStatus) {
+		workloadErr := err
 		if stepErr != nil {
 			err = errors.Join(err, stepErr)
 			// A later workload wakeup must not postpone failed release cleanup or placement.
@@ -140,7 +141,7 @@ func (r *graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 
 		statusErr := r.updateStatus(ctx, deployment, previous)
 		if statusErr == nil {
-			r.recordRefreshWarning(dgd, deployment, previous)
+			r.recordModelExpressWarnings(dgd, deployment, previous, workloadErr)
 		}
 		if retryErr := errors.Join(statusErr, refreshErr); retryErr != nil {
 			err = errors.Join(err, retryErr)

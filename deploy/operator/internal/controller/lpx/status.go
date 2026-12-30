@@ -5,6 +5,7 @@ package lpx
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -118,12 +119,22 @@ func (r *graphReconciler) updateStatus(ctx context.Context, deployment *v1alpha1
 }
 
 // The DGD can be nil if the controller could not retrieve the owner.
-func (r *graphReconciler) recordRefreshWarning(
+func (r *graphReconciler) recordModelExpressWarnings(
 	dgd *v1beta1.DynamoGraphDeployment,
 	deployment *v1alpha1.LPXGraphDeployment,
 	previous *v1alpha1.LPXGraphDeploymentStatus,
+	workloadErr error,
 ) {
 	if dgd == nil {
+		return
+	}
+	if errors.Is(workloadErr, errDownloadFailed) {
+		ready := meta.FindStatusCondition(deployment.Status.Conditions, v1alpha1.LPXReadyCondition)
+		stored := meta.FindStatusCondition(previous.Conditions, v1alpha1.LPXReadyCondition)
+		if !apiequality.Semantic.DeepEqual(ready, stored) {
+			r.recorder.Eventf(dgd, deployment, "Warning", "ModelExpressDownloadFailed", "Download",
+				"%s", truncateMessage(workloadErr.Error(), maxEventNoteSize))
+		}
 		return
 	}
 	refresh := meta.FindStatusCondition(deployment.Status.Conditions, refreshFailedCondition)

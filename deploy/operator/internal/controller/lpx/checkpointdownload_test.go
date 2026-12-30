@@ -20,6 +20,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -69,7 +70,7 @@ func TestEnsureCheckpointsDownloaded(t *testing.T) {
 			name:           "reports a download error with the checkpoint identity",
 			ready:          map[string]bool{checkpointTestOtherKey: true},
 			err:            map[string]error{checkpointTestKey: fmt.Errorf("repository not found")},
-			wantErr:        `ensure checkpoint "` + checkpointTestKey + `" is downloaded: repository not found`,
+			wantErr:        `checkpoint "` + checkpointTestKey + `" download failed: repository not found`,
 			wantCalls:      []string{checkpointTestOtherKey, checkpointTestKey},
 			wantDownloaded: []string{checkpointTestOtherKey},
 		},
@@ -114,11 +115,23 @@ func TestHybridCheckpointDownloadGatesRendering(t *testing.T) {
 	reconciler := newLPXCheckpointTestReconciler(t, registry, child, dgd)
 	request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(child)}
 
+	t.Log("Identify the failed checkpoint in the DGD warning")
+	registry.err = map[string]error{checkpointTestKey: fmt.Errorf("missing checkpoint")}
+	_, err := reconciler.Reconcile(t.Context(), request)
+	require.ErrorIs(t, err, registry.err[checkpointTestKey])
+	warnings := reconciler.recorder.(*events.FakeRecorder).Events
+	require.Len(t, warnings, 1)
+	warning := <-warnings
+	require.Contains(t, warning, "Warning ModelExpressDownloadFailed")
+	require.Contains(t, warning, checkpointTestKey)
+	require.Contains(t, warning, "missing checkpoint")
+
 	t.Log("Hold the workload and name the pending checkpoint in the Ready condition")
+	registry.err = nil
 	result, err := reconciler.Reconcile(t.Context(), request)
 	require.NoError(t, err)
 	require.Equal(t, modelDownloadRequeueAfter, result.RequeueAfter)
-	require.Equal(t, []string{checkpointTestKey}, registry.checkpointCalls)
+	require.Equal(t, []string{checkpointTestKey, checkpointTestKey}, registry.checkpointCalls)
 	require.NoError(t, reconciler.Get(t.Context(), request.NamespacedName, child))
 	ready := meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition)
 	require.NotNil(t, ready)
@@ -381,7 +394,7 @@ func TestPendingCheckpointKeepsReleasingAgentPods(t *testing.T) {
 		{
 			name:    "download error",
 			err:     fmt.Errorf("model express unavailable"),
-			wantErr: fmt.Sprintf("ensure checkpoint %q is downloaded: model express unavailable", checkpointTestKey),
+			wantErr: fmt.Sprintf("checkpoint %q download failed: model express unavailable", checkpointTestKey),
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
