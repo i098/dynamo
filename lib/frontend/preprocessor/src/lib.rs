@@ -2039,12 +2039,11 @@ fn parse_embedding_add_special_tokens(value: &str) -> Option<bool> {
 /// tens of seconds. Falls back to inline on the current-thread runtime, where
 /// `block_in_place` is not available.
 ///
-/// Tokenization already does this via `spawn_blocking` (see `encode_with_timing`);
-/// the template render was the remaining synchronous step on the request path.
-fn off_runtime<T>(f: impl FnOnce() -> T) -> T {
+/// The callback can also tokenize a short prompt if it runs in a blocking section.
+fn off_runtime<T>(f: impl FnOnce(bool) -> T) -> T {
     match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
-        Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
-        _ => f(),
+        Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(|| f(true)),
+        _ => f(false),
     }
 }
 
@@ -3741,29 +3740,60 @@ impl OpenAIPreprocessor {
         let preprocess_start = Instant::now();
         let mut builder = self.builder_with_lora(request, lora_name, runtime_lora)?;
 
-        let template_start = Instant::now();
-        let (formatted_prompt, prompt_injected_reasoning) = {
+        let render = || {
             let _nvtx = dynamo_nvtx_keyed_range!("preprocess.template", options.nvtx_key);
-            off_runtime(|| {
-                let (prompt, prefill) = self.apply_template_and_prefill(request)?;
-                let prompt = match (prompt, tool_result_indices) {
-                    (Some(prompt), Some(indices)) => Some(indices.apply(prompt)?),
-                    (prompt, _) => prompt,
-                };
-                Ok::<_, anyhow::Error>((prompt, prefill))
-            })
-            .with_context(|| "Failed to apply prompt template")?
+            let (prompt, prefill) = self.apply_template_and_prefill(request)?;
+            let prompt = match (prompt, tool_result_indices) {
+                (Some(prompt), Some(indices)) => Some(indices.apply(prompt)?),
+                (prompt, _) => prompt,
+            };
+            Ok::<_, anyhow::Error>((prompt, prefill))
         };
-        *options.timings.template.get_or_insert_default() += template_start.elapsed();
 
-        let tokenize_start = Instant::now();
-        let (token_ids, annotations) = {
+        let template_start = Instant::now();
+        let (formatted_prompt, prompt_injected_reasoning, encoded) = off_runtime(|can_block| {
+            let (prompt, prefill) = render().context("Failed to apply prompt template")?;
+            *options.timings.template.get_or_insert_default() += template_start.elapsed();
+
+            // Borrow the rendered text here, as the EPP does, to avoid copying it
+            // into a second blocking task. Keep long encodes on the bounded pool.
+            let encoded = if can_block
+                && let Some(prompt) = &prompt
+                && self.can_tokenize_with_template(request, prompt)
+            {
+                let start = Instant::now();
+                let _nvtx = dynamo_nvtx_keyed_range!("preprocess.tokenize", options.nvtx_key);
+                // A spawned encode reports unexpected panics through JoinError.
+                // Keep that error boundary when we borrow the prompt here.
+                let encoding = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.tokenize_rendered_prompt(prompt)
+                }))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("tokenizer panicked")))
+                .context("Failed to gather tokens")?;
+                let elapsed = start.elapsed();
+                *options.timings.tokenize.get_or_insert_default() += elapsed;
+                if let Some(tracker) = tracker {
+                    tracker.record_tokenize_latency(elapsed);
+                }
+                Some(encoding.into_token_ids())
+            } else {
+                None
+            };
+            Ok::<_, anyhow::Error>((prompt, prefill, encoded))
+        })?;
+
+        let (token_ids, annotations) = if let Some(ids) = encoded {
+            (ids, HashMap::new())
+        } else {
+            let start = Instant::now();
             let _nvtx = dynamo_nvtx_keyed_range!("preprocess.tokenize", options.nvtx_key);
-            self.gather_tokens(request, formatted_prompt.as_ref(), tracker)
+            let result = self
+                .gather_tokens(request, formatted_prompt.as_ref(), tracker)
                 .await
-                .with_context(|| "Failed to gather tokens")?
+                .context("Failed to gather tokens")?;
+            *options.timings.tokenize.get_or_insert_default() += start.elapsed();
+            result
         };
-        *options.timings.tokenize.get_or_insert_default() += tokenize_start.elapsed();
 
         let (_mm_routing_entries, image_tokens) = self
             .gather_multi_modal_data_with_image_tokens(
@@ -5529,6 +5559,24 @@ impl OpenAIPreprocessor {
         } else {
             (width, height)
         })
+    }
+
+    // Only single text inputs produce a rendered prompt. Leave supplied IDs,
+    // backend warnings, NUL handling and requested annotations to gather_tokens.
+    fn can_tokenize_with_template<R: AnnotationsProvider + NvExtProvider>(
+        &self,
+        request: &R,
+        prompt: &RenderedPrompt,
+    ) -> bool {
+        const MAX_BYTES: usize = 1024;
+        self.chat_pipeline
+            && prompt.as_str().len() <= MAX_BYTES
+            && !prompt.as_str().contains('\0')
+            && !request
+                .nvext()
+                .is_some_and(|ext| ext.token_data.is_some() || ext.backend_instance_id.is_some())
+            && !request.has_annotation(ANNOTATION_FORMATTED_PROMPT)
+            && !request.has_annotation(ANNOTATION_TOKEN_IDS)
     }
 
     /// Tokenize the request and return the token ids alongside any annotations
@@ -12453,6 +12501,118 @@ mod tests {
                 );
             }
         }
+    }
+
+    struct ChatTokenizerProbe {
+        inner: Arc<dyn Tokenizer>,
+        calls: std::sync::Mutex<Vec<Option<tokio::task::Id>>>,
+    }
+
+    impl dynamo_tokenizers::traits::Encoder for ChatTokenizerProbe {
+        fn encode(&self, input: &str) -> anyhow::Result<Encoding> {
+            self.calls.lock().unwrap().push(tokio::task::try_id());
+            if input == "panic" {
+                panic!("unexpected tokenizer panic");
+            }
+            self.inner.encode(input)
+        }
+    }
+
+    impl dynamo_tokenizers::traits::Decoder for ChatTokenizerProbe {
+        fn decode(
+            &self,
+            ids: &[TokenIdType],
+            skip_special_tokens: bool,
+        ) -> anyhow::Result<dynamo_tokenizers::traits::DecodeResult> {
+            self.inner.decode(ids, skip_special_tokens)
+        }
+    }
+
+    impl Tokenizer for ChatTokenizerProbe {}
+
+    fn chat_tokenizer_probe() -> (OpenAIPreprocessor, Arc<ChatTokenizerProbe>) {
+        let mut processor = Arc::into_inner(mock_llama_preprocessor()).unwrap();
+        processor.formatter = test_prompt_formatter("{{ messages[0].content }}");
+        let probe = Arc::new(ChatTokenizerProbe {
+            inner: processor.tokenizer.clone(),
+            calls: Default::default(),
+        });
+        processor.tokenizer = probe.clone();
+        (processor, probe)
+    }
+
+    fn probe_request(content: &str, nvext: serde_json::Value) -> NvCreateChatCompletionRequest {
+        serde_json::from_value(serde_json::json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": content}],
+            "nvext": nvext,
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn short_chat_tokenizes_once_in_the_render_task() {
+        let (processor, probe) = chat_tokenizer_probe();
+        let text = "é".repeat(512);
+        let request = probe_request(
+            &text,
+            serde_json::json!({"extra_fields": ["prompt_token_ids"]}),
+        );
+        let tracker = RequestTracker::new();
+        let (short, annotations, _) = processor
+            .preprocess_request(&request, Some(&tracker))
+            .await
+            .unwrap();
+        assert_eq!(*probe.calls.lock().unwrap(), [tokio::task::try_id()]);
+        assert!(annotations.is_empty());
+        assert_eq!(tracker.prompt_token_ids(), Some(short.token_ids.as_slice()));
+
+        for (name, expected) in [
+            (ANNOTATION_FORMATTED_PROMPT, text.clone()),
+            (
+                ANNOTATION_TOKEN_IDS,
+                serde_json::to_string(short.token_ids.as_ref()).unwrap(),
+            ),
+        ] {
+            let annotated = probe_request(&text, serde_json::json!({"annotations": [name]}));
+            let (full, annotations, _) = processor
+                .preprocess_request(&annotated, None)
+                .await
+                .unwrap();
+            assert_eq!(full.token_ids, short.token_ids);
+            assert_eq!(annotations[name], expected);
+        }
+
+        let long = probe_request(&(text + "a"), serde_json::json!({}));
+        processor.preprocess_request(&long, None).await.unwrap();
+        let supplied = probe_request("short", serde_json::json!({"token_data": [1, 2]}));
+        let (result, _, _) = processor.preprocess_request(&supplied, None).await.unwrap();
+        assert_eq!(result.token_ids.as_ref(), &[1, 2]);
+
+        let calls = probe.calls.lock().unwrap();
+        assert_eq!(calls.len(), 4);
+        assert!(calls[1..].iter().all(|id| *id != tokio::task::try_id()));
+    }
+
+    #[tokio::test]
+    async fn current_thread_runtime_offloads_short_chat_tokenization() {
+        let (processor, probe) = chat_tokenizer_probe();
+        let request = probe_request("short", serde_json::json!({}));
+        processor.preprocess_request(&request, None).await.unwrap();
+        assert_ne!(probe.calls.lock().unwrap()[0], tokio::task::try_id());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn short_chat_tokenizer_panic_returns_an_error() {
+        let (processor, probe) = chat_tokenizer_probe();
+        let request = probe_request("panic", serde_json::json!({}));
+        let error = processor
+            .preprocess_request(&request, None)
+            .await
+            .unwrap_err();
+        assert_eq!(*probe.calls.lock().unwrap(), [tokio::task::try_id()]);
+        assert_eq!(error.to_string(), "Failed to gather tokens");
+        assert!(error.downcast_ref::<DynamoError>().is_none());
     }
 
     struct SystemOneCountingTokenizer(Arc<std::sync::atomic::AtomicUsize>);
